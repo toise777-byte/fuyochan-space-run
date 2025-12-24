@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>ふゅーちゃん宇宙ラン — 瞬間判断</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans JP",sans-serif; background:#070a14; color:#e8eefc; }
+    .wrap { max-width: 1024px; margin: 0 auto; padding: 12px; }
+    .hud { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:8px; }
+    .hud .left { display:flex; flex-wrap:wrap; gap:14px; opacity:.95; }
+    .badge { font-size:11px; opacity:.8; }
+    button { background:#17213a; border:1px solid #2a3760; color:#e8eefc; border-radius:10px; padding:8px 12px; cursor:pointer; }
+    button:hover { filter: brightness(1.12); }
+    canvas { width: 100%; height:auto; display:block; background:#0b1020; border:1px solid #2a3760; border-radius: 14px; }
+    .hint { margin-top:8px; font-size:12px; opacity:.85; line-height:1.6; }
+    .touch { margin-top:10px; display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+    .tbtn { padding:14px 10px; border-radius:12px; border:1px solid #2a3760; background:#0f1833; color:#e8eefc; font-weight:700; user-select:none; touch-action:manipulation; }
+    .tbtn:active { transform: translateY(1px); filter: brightness(1.15); }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hud">
+    <div class="left">
+      <div>Stage: <b id="stage">1</b>/5</div>
+      <div>Points: <b id="pt">0</b></div>
+      <div>Best: <b id="best">0</b></div>
+      <div class="badge">※音は「最初の操作」後に有効化されます（BGMも同様）</div>
+    </div>
+    <div class="right">
+      <button id="save">Save</button>
+      <button id="load">Load</button>
+      <button id="reset">Reset</button>
+    </div>
+  </div>
+
+  <canvas id="game" width="960" height="540"></canvas>
+
+  <div class="hint">
+    ← →：移動 / Space：ジャンプ / Shift：ダッシュ（長押し）<br>
+    ルール：落とし穴は「点滅予兆 → 開口」。開口後に上にいると落下してゲームオーバー。<br>
+    BGM: sound/BGM.mp3 / GameOver: sound/Gameover.mp3
+  </div>
+
+  <div class="touch">
+    <button class="tbtn" data-key="ArrowLeft">←</button>
+    <button class="tbtn" data-key="ArrowRight">→</button>
+    <button class="tbtn" data-key="ShiftLeft">Dash</button>
+    <button class="tbtn" data-key="Space">Jump</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  // ===========================
+  // Assets
+  // ===========================
+  const ASSET = {
+    img: {
+      stand:      "img/pome_stand.png",
+      walkLeft:   "img/pome_walk_left.png",
+      walkRight:  "img/pome_walk_right.png",
+      jump:       "img/pome_jump.png",
+      bg:         "img/background.png"
+    },
+    sound: {
+      coin:     "sound/itemget_002.mp3",
+      rare:     "sound/itemget_013.mp3",
+      jump:     "sound/jump_003.mp3",
+      bgm:      "sound/BGM.mp3",
+      gameover: "sound/Gameover.mp3"
+    }
+  };
+
+  // ===========================
+  // Canvas / UI
+  // ===========================
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const ui = {
+    stage: document.getElementById("stage"),
+    pt: document.getElementById("pt"),
+    best: document.getElementById("best")
+  };
+
+  // ===========================
+  // Input
+  // ===========================
+  const keys = new Set();
+  window.addEventListener("keydown", (e) => { keys.add(e.code); unlockAudio(); });
+  window.addEventListener("keyup",   (e) => { keys.delete(e.code); });
+
+  for (const btn of document.querySelectorAll(".tbtn")) {
+    const code = btn.dataset.key;
+    btn.addEventListener("pointerdown", () => { keys.add(code); unlockAudio(); });
+    btn.addEventListener("pointerup",   () => keys.delete(code));
+    btn.addEventListener("pointercancel", () => keys.delete(code));
+    btn.addEventListener("pointerleave",  () => keys.delete(code));
+  }
+
+  // ===========================
+  // Image loader (fail-safe)
+  // ===========================
+  function loadImage(src) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve({ ok:true, img });
+      img.onerror = () => resolve({ ok:false, img:null });
+      img.src = src;
+    });
+  }
+  const IMG = { stand:null, walkLeft:null, walkRight:null, jump:null, bg:null };
+  async function loadImages() {
+    IMG.stand = (await loadImage(ASSET.img.stand)).img;
+    IMG.walkLeft = (await loadImage(ASSET.img.walkLeft)).img;
+    IMG.walkRight = (await loadImage(ASSET.img.walkRight)).img;
+    IMG.jump = (await loadImage(ASSET.img.jump)).img;
+    IMG.bg = (await loadImage(ASSET.img.bg)).img;
+  }
+
+  // ===========================
+  // Audio (user gesture required)
+  // ===========================
+  let audioUnlocked = false;
+
+  const SND = {
+    coin:     new Audio(ASSET.sound.coin),
+    rare:     new Audio(ASSET.sound.rare),
+    jump:     new Audio(ASSET.sound.jump),
+    gameover: new Audio(ASSET.sound.gameover),
+    bgm:      new Audio(ASSET.sound.bgm),
+  };
+  for (const k of Object.keys(SND)) SND[k].preload = "auto";
+
+  SND.bgm.loop = true;
+  SND.bgm.volume = 0.35;
+
+  function unlockAudio() {
+    if (audioUnlocked) return;
+    audioUnlocked = true;
+
+    // iOS/Safari対策：最初の操作でBGM再生開始（自動再生規制回避）
+    try {
+      SND.bgm.volume = 0.0001;
+      SND.bgm.play().then(() => {
+        SND.bgm.volume = 0.35;
+      }).catch(() => {
+        // 端末依存で失敗する場合があるが、その後の操作で再度unlockが走る
+      });
+    } catch {}
+  }
+
+  function playSfx(name) {
+    if (!audioUnlocked) return;
+    const base = SND[name];
+    if (!base) return;
+    if (name === "bgm") return;
+
+    const s = base.cloneNode(true);
+    s.volume = 0.9;
+    s.play().catch(()=>{});
+  }
+
+  function pauseBgm() {
+    try { SND.bgm.pause(); } catch {}
+  }
+
+  // ===========================
+  // Physics / Helpers
+  // ===========================
+  const GRAVITY = 2400;
+  const FLOOR_Y = 460;
+  const clamp = (v,min,max)=>Math.max(min,Math.min(max,v));
+  function aabb(ax,ay,aw,ah, bx,by,bw,bh) {
+    return ax < bx+bw && ax+aw > bx && ay < by+bh && ay+ah > by;
+  }
+
+  // ===========================
+  // Stage (points-driven)
+  // ===========================
+  const STAGES = [
+    { name:"星屑プロムナード",    ptFrom:0,   pitBase:2, pitMax:6,  pitSpeed:90,  itemRate:0.92 },
+    { name:"ネビュラ・マーケット", ptFrom:60,  pitBase:3, pitMax:9,  pitSpeed:130, itemRate:0.90 },
+    { name:"オービタル・パーク",   ptFrom:150, pitBase:4, pitMax:12, pitSpeed:170, itemRate:0.88 },
+    { name:"彗星リバーサイド",     ptFrom:280, pitBase:5, pitMax:16, pitSpeed:220, itemRate:0.86 },
+    { name:"王の通信塔（再会）",    ptFrom:450, pitBase:6, pitMax:20, pitSpeed:280, itemRate:0.84 },
+  ];
+  function stageIndexByPoints(pt) {
+    let idx = 0;
+    for (let i=0;i<STAGES.length;i++) if (pt >= STAGES[i].ptFrom) idx = i;
+    return idx;
+  }
+
+  // Telegraph time: decreases as points increase (instant decision core)
+  function telegraphSeconds(pt) {
+    const t = 0.95 - (pt / 700);
+    return clamp(t, 0.28, 0.95);
+  }
+
+  // ===========================
+  // Game State
+  // ===========================
+  const state = {
+    pt: 0,
+    best: 0,
+    stageIndex: 0,
+    gameOver: false,
+    win: false,
+    message: "",
+    messageT: 0,
+  };
+
+  const player = {
+    x: 120,
+    y: FLOOR_Y - 64,
+    w: 64,
+    h: 64,
+    vx: 0,
+    vy: 0,
+    onGround: true,
+    animT: 0
+  };
+
+  function showMsg(text, seconds=2.0) {
+    state.message = text;
+    state.messageT = seconds;
+  }
+
+  // ===========================
+  // Items
+  // ===========================
+  const items = [];
+  let itemSpawnT = 0;
+
+  function spawnItem(stageCfg) {
+    const rare = Math.random() < 0.08;
+    const x = 120 + Math.random() * (canvas.width - 220);
+    const y = FLOOR_Y - (rare ? 92 : 74) - Math.random() * 40;
+    items.push({ x, y, r: rare ? 14 : 12, type: rare ? "rare" : "coin", vx: (Math.random()*2-1)*25 });
+  }
+
+  function addPoints(n) {
+    state.pt += n;
+
+    const newIdx = stageIndexByPoints(state.pt);
+    if (newIdx !== state.stageIndex) {
+      state.stageIndex = newIdx;
+      pits.length = 0;
+      items.length = 0;
+      player.x = 120;
+      player.vx = 0;
+      showMsg(`Stage ${newIdx+1}: ${STAGES[newIdx].name}`, 2.4);
+    }
+
+    // Win condition (not too short)
+    if (!state.win && state.pt >= 650) {
+      state.win = true;
+      state.gameOver = true;
+      showMsg("通信塔が起動… AIの王様と再会した。", 999);
+      state.best = Math.max(state.best, state.pt);
+      localStorage.setItem("fuyubest_v2", String(state.best));
+    }
+
+    state.best = Math.max(state.best, state.pt);
+    localStorage.setItem("fuyubest_v2", String(state.best));
+  }
+
+  // ===========================
+  // Pits (instant decision core)
+  // ===========================
+  const pits = [];
+  let pitSpawnT = 0;
+
+  const SAFE_ZONE_X = 170;
+  const NO_SPAWN_RADIUS = 220;
+  const PIT_MIN_GAP = 110;
+
+  function pitTargetCount(stageCfg, pt) {
+    const extra = Math.floor(pt / 55);
+    return clamp(stageCfg.pitBase + extra, stageCfg.pitBase, stageCfg.pitMax);
+  }
+
+  function canSpawnPitAt(x, w) {
+    const pc = player.x + player.w * 0.5;
+    const pitc = x + w * 0.5;
+    if (Math.abs(pitc - pc) < NO_SPAWN_RADIUS) return false;
+
+    for (const p of pits) {
+      const c = p.x + p.w*0.5;
+      if (Math.abs(pitc - c) < PIT_MIN_GAP) return false;
+    }
+    return true;
+  }
+
+  function spawnPit(stageCfg, pt) {
+    const w = 75 + Math.random()*95;
+    const tele = telegraphSeconds(pt);
+
+    for (let tries=0; tries<14; tries++) {
+      const x = SAFE_ZONE_X + Math.random() * (canvas.width - SAFE_ZONE_X - w - 20);
+      if (!canSpawnPitAt(x, w)) continue;
+
+      const vx = (Math.random() < 0.5 ? -1 : 1) * (stageCfg.pitSpeed * (0.65 + Math.random()*0.85));
+      pits.push({ x, w, vx, state: "warning", t: tele, teleTotal: tele, openDelay: 0 });
+      return;
+    }
+  }
+
+  function isOverActivePit(px, pw) {
+    const footX = px + pw * 0.52;
+    for (const p of pits) {
+      if (p.state !== "active") continue;
+      if (footX > p.x + 6 && footX < p.x + p.w - 6) return p;
+    }
+    return null;
+  }
+
+  // ===========================
+  // Save / Load / Reset
+  // ===========================
+  const SAVE_KEY = "fuyusave_judge_v2";
+
+  function saveGame() {
+    const data = { pt: state.pt, best: state.best };
+    localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+    showMsg("保存しました", 1.4);
+  }
+
+  function loadGame() {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) { showMsg("保存データがありません", 1.6); return; }
+    try {
+      const d = JSON.parse(raw);
+      state.pt = Math.max(0, d.pt ?? 0);
+      state.best = Math.max(0, d.best ?? 0);
+      state.stageIndex = stageIndexByPoints(state.pt);
+      resetRun(false);
+      showMsg("ロードしました", 1.4);
+    } catch {
+      showMsg("ロードに失敗（データ破損）", 1.8);
+    }
+  }
+
+  function resetRun(hard=true) {
+    if (hard) state.pt = 0;
+    state.stageIndex = stageIndexByPoints(state.pt);
+    state.gameOver = false;
+    state.win = false;
+    player.x = 120;
+    player.y = FLOOR_Y - 64;
+    player.vx = 0;
+    player.vy = 0;
+    player.onGround = true;
+    items.length = 0;
+    pits.length = 0;
+    itemSpawnT = 0;
+    pitSpawnT = 0;
+    showMsg("予兆を見て避けろ。遅れたら落ちる。", 2.2);
+  }
+
+  document.getElementById("save").addEventListener("click", () => { unlockAudio(); saveGame(); });
+  document.getElementById("load").addEventListener("click", () => { unlockAudio(); loadGame(); });
+  document.getElementById("reset").addEventListener("click", () => { unlockAudio(); resetRun(true); });
+
+  const bestRaw = localStorage.getItem("fuyubest_v2");
+  state.best = bestRaw ? Number(bestRaw) || 0 : 0;
+
+  // ===========================
+  // Update / Render
+  // ===========================
+  let last = performance.now();
+
+  function update(dt) {
+    ui.stage.textContent = String(state.stageIndex + 1);
+    ui.pt.textContent = String(state.pt);
+    ui.best.textContent = String(state.best);
+
+    if (state.messageT > 0) state.messageT -= dt;
+    if (state.messageT <= 0) state.message = "";
+
+    if (state.gameOver) return;
+
+    const stageCfg = STAGES[state.stageIndex];
+
+    // movement
+    const baseSpeed = 255;
+    const dash = keys.has("ShiftLeft") || keys.has("ShiftRight");
+    const maxSpeed = baseSpeed * (dash ? 1.55 : 1.0);
+
+    let ax = 0;
+    if (keys.has("ArrowLeft")) ax = -1;
+    if (keys.has("ArrowRight")) ax = 1;
+
+    const accel = 1950;
+    const friction = 2500;
+
+    if (ax !== 0) player.vx += ax * accel * dt;
+    else {
+      const s = Math.sign(player.vx);
+      const mag = Math.abs(player.vx);
+      const dec = friction * dt;
+      player.vx = (mag <= dec) ? 0 : (mag - dec) * s;
+    }
+    player.vx = clamp(player.vx, -maxSpeed, maxSpeed);
+
+    // jump
+    if (keys.has("Space") && player.onGround) {
+      player.vy = -760;
+      player.onGround = false;
+      playSfx("jump");
+    }
+
+    // gravity & integrate
+    player.vy += GRAVITY * dt;
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+    player.x = clamp(player.x, 0, canvas.width - player.w);
+
+    // pits: spawn / update
+    const target = pitTargetCount(stageCfg, state.pt);
+    pitSpawnT -= dt;
+
+    const tele = telegraphSeconds(state.pt);
+    const spawnInterval = clamp(1.05 - (0.35 * (0.95 - tele)), 0.55, 1.05);
+
+    if (pits.length < target && pitSpawnT <= 0) {
+      spawnPit(stageCfg, state.pt);
+      pitSpawnT = spawnInterval + Math.random()*0.35;
+    }
+
+    for (const p of pits) {
+      const vScale = (p.state === "warning") ? 0.75 : 1.0;
+      p.x += p.vx * vScale * dt;
+
+      if (p.x < SAFE_ZONE_X) { p.x = SAFE_ZONE_X; p.vx *= -1; }
+      if (p.x + p.w > canvas.width - 10) { p.x = canvas.width - 10 - p.w; p.vx *= -1; }
+
+      if (p.state === "warning") {
+        p.t -= dt;
+        if (p.t <= 0) {
+          p.state = "active";
+          p.openDelay = 0.08; // ultra short mercy
+        }
+      } else if (p.state === "active" && p.openDelay > 0) {
+        p.openDelay -= dt;
+        if (p.openDelay < 0) p.openDelay = 0;
+      }
+    }
+
+    // ground check with active pits only
+    const pit = isOverActivePit(player.x, player.w);
+    const delayed = pit && pit.openDelay > 0;
+
+    if (!pit || delayed) {
+      if (player.y >= FLOOR_Y - player.h) {
+        player.y = FLOOR_Y - player.h;
+        player.vy = 0;
+        player.onGround = true;
+      } else {
+        player.onGround = false;
+      }
+    } else {
+      // no floor -> fall
+      player.onGround = false;
+    }
+
+    // items spawn & collect
+    itemSpawnT -= dt;
+    if (itemSpawnT <= 0) {
+      spawnItem(stageCfg);
+      itemSpawnT = (0.95 + Math.random()*0.95) / stageCfg.itemRate;
+    }
+
+    for (let i=items.length-1; i>=0; i--) {
+      const it = items[i];
+      it.x += it.vx * dt;
+      if (it.x < 12 || it.x > canvas.width - 12) it.vx *= -1;
+
+      if (aabb(player.x, player.y, player.w, player.h, it.x-it.r, it.y-it.r, it.r*2, it.r*2)) {
+        if (it.type === "coin") { playSfx("coin"); addPoints(3); }
+        else { playSfx("rare"); addPoints(10); showMsg("レアAIコア！", 1.0); }
+        items.splice(i, 1);
+      }
+    }
+
+    // game over: fell out
+    if (player.y > canvas.height + 120) {
+      state.gameOver = true;
+      state.win = false;
+      playSfx("gameover");
+      pauseBgm(); // 好み：ゲームオーバーでBGM停止（不要なら削除）
+      showMsg("落下… 通信断（Game Over）", 999);
+      state.best = Math.max(state.best, state.pt);
+      localStorage.setItem("fuyubest_v2", String(state.best));
+    }
+  }
+
+  // ===========================
+  // Render
+  // ===========================
+  function drawBackground() {
+    if (IMG.bg) {
+      ctx.drawImage(IMG.bg, 0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "rgba(5,8,18,0.35)";
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      return;
+    }
+    const g = ctx.createLinearGradient(0,0,0,canvas.height);
+    g.addColorStop(0, "#081028");
+    g.addColorStop(1, "#03040a");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    for (let i=0;i<90;i++){
+      const x = (i*97 + (performance.now()*0.012)) % canvas.width;
+      const y = (i*53) % canvas.height;
+      ctx.fillRect(x,y,(i%3===0)?2:1,(i%3===0)?2:1);
+    }
+  }
+
+  function drawFloor() {
+    ctx.fillStyle = "rgba(120,160,255,0.10)";
+    ctx.fillRect(0, FLOOR_Y, canvas.width, canvas.height - FLOOR_Y);
+    ctx.strokeStyle = "rgba(160,190,255,0.25)";
+    ctx.beginPath();
+    ctx.moveTo(0, FLOOR_Y);
+    ctx.lineTo(canvas.width, FLOOR_Y);
+    ctx.stroke();
+  }
+
+  function drawPits() {
+    const blink = (Math.sin(performance.now()/85) > 0);
+
+    for (const p of pits) {
+      if (p.state === "warning") {
+        const alpha = blink ? 0.55 : 0.20;
+        ctx.fillStyle = `rgba(255,90,120,${alpha})`;
+        ctx.fillRect(p.x, FLOOR_Y-10, p.w, 10);
+        ctx.strokeStyle = `rgba(255,90,120,${alpha})`;
+        ctx.strokeRect(p.x, FLOOR_Y-10, p.w, 10);
+
+        const ratio = clamp(p.t / p.teleTotal, 0, 1);
+        ctx.fillStyle = "rgba(255,255,255,0.10)";
+        ctx.fillRect(p.x, FLOOR_Y-16, p.w, 4);
+        ctx.fillStyle = "rgba(255,90,120,0.55)";
+        ctx.fillRect(p.x, FLOOR_Y-16, p.w * (1-ratio), 4);
+
+      } else {
+        ctx.fillStyle = "rgba(0,0,0,0.75)";
+        ctx.fillRect(p.x, FLOOR_Y, p.w, canvas.height - FLOOR_Y);
+        ctx.strokeStyle = "rgba(255,90,120,0.45)";
+        ctx.strokeRect(p.x, FLOOR_Y, p.w, canvas.height - FLOOR_Y);
+        ctx.fillStyle = "rgba(255,90,120,0.20)";
+        ctx.fillRect(p.x, FLOOR_Y-10, p.w, 10);
+      }
+    }
+  }
+
+  function drawItems() {
+    for (const it of items) {
+      ctx.beginPath();
+      ctx.arc(it.x, it.y, it.r, 0, Math.PI*2);
+      ctx.fillStyle = (it.type==="rare") ? "rgba(255,140,220,0.85)" : "rgba(255,220,120,0.85)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.35)";
+      ctx.stroke();
+    }
+  }
+
+  function drawPlayer() {
+    const moving = Math.abs(player.vx) > 40;
+    let sprite = IMG.stand;
+
+    if (!player.onGround && IMG.jump) sprite = IMG.jump;
+    else if (moving) {
+      const t = (player.animT / 0.18) | 0;
+      const odd = (t % 2) === 1;
+      sprite = odd ? (IMG.walkLeft || IMG.stand) : (IMG.walkRight || IMG.stand);
+    } else sprite = IMG.stand;
+
+    if (!sprite) {
+      ctx.fillStyle = "rgba(180,220,255,0.65)";
+      ctx.fillRect(player.x, player.y, player.w, player.h);
+      ctx.strokeStyle = "rgba(255,255,255,0.3)";
+      ctx.strokeRect(player.x, player.y, player.w, player.h);
+      return;
+    }
+    ctx.drawImage(sprite, player.x, player.y, player.w, player.h);
+  }
+
+  function drawOverlay() {
+    const stageCfg = STAGES[state.stageIndex];
+
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.font = "16px system-ui";
+    ctx.fillText(`${state.stageIndex+1}: ${stageCfg.name}`, 16, 26);
+
+    ctx.font = "12px system-ui";
+    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    ctx.fillText(`予兆: ${telegraphSeconds(state.pt).toFixed(2)}s`, 16, 46);
+
+    if (state.message) {
+      ctx.fillStyle = "rgba(10,14,28,0.70)";
+      ctx.fillRect(12, 56, canvas.width-24, 44);
+      ctx.strokeStyle = "rgba(160,190,255,0.25)";
+      ctx.strokeRect(12, 56, canvas.width-24, 44);
+      ctx.fillStyle = "rgba(255,255,255,0.92)";
+      ctx.font = "14px system-ui";
+      ctx.fillText(state.message, 24, 84);
+    }
+
+    if (state.gameOver) {
+      ctx.fillStyle = "rgba(0,0,0,0.60)";
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+
+      ctx.fillStyle = "rgba(255,255,255,0.96)";
+      ctx.font = "28px system-ui";
+      ctx.fillText(state.win ? "END — 再会" : "GAME OVER", 360, 220);
+
+      ctx.font = "16px system-ui";
+      ctx.fillText(state.win ? "AIの王様と再会し、宇宙都市の通信が復旧した。" : "落とし穴に落ちた。判断が遅れた。", 230, 255);
+      ctx.fillText(`Score: ${state.pt} / Best: ${state.best}`, 360, 285);
+      ctx.fillText("Resetでやり直し / Saveで記録 / Loadで再開", 265, 315);
+    }
+  }
+
+  function render() {
+    drawBackground();
+    drawFloor();
+    drawPits();
+    drawItems();
+    drawPlayer();
+    drawOverlay();
+  }
+
+  function loop(now) {
+    const dt = Math.min(0.033, (now - last) / 1000);
+    last = now;
+    player.animT += dt;
+    update(dt);
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  // ===========================
+  // Boot
+  // ===========================
+  (async () => {
+    await loadImages();
+    resetRun(true);
+    requestAnimationFrame(loop);
+  })();
+
+})();
+</script>
+</body>
+</html>
